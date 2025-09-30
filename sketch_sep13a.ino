@@ -7,25 +7,25 @@
 
 RF24 radio(CE_PIN, CSN_PIN);
 
-// --- USER CONFIG ---
-#define TEST_CHANNEL 76   // DJI centrālais kanāls
-#define MODE 2           // 1=BEACON, 2=TELEMETRY, 3=CONTINUOUS, 4=PULSED
+// --- HIGH PERFORMANCE CONFIG ---
+#define TEST_CHANNEL 76
+#define MODE 4  // 1=BEACON, 2=TELEMETRY, 3=CONTINUOUS, 4=PULSED
 
-// Mode parameters (optimized for DJI-like behavior)
-const unsigned long BEACON_interval_ms = 20;    // 50 Hz
-const int TELE_PACKETS = 8;
-const unsigned long TELE_inner_delay_ms = 2;
-const unsigned long TELE_period_ms = 100;
-const unsigned long CONT_delay_ms = 5;         // 200 Hz
-const unsigned long PULSE_burst_ms = 200;
-const unsigned long PULSE_period_ms = 1000;
+// Maximized transmission parameters
+const unsigned long BEACON_interval_ms = 1;     // 1000 Hz (!)
+const int TELE_PACKETS = 16;                    // Vairāk paketes burstā
+const unsigned long TELE_inner_delay_ms = 0;    // Bez aiztures burstā
+const unsigned long TELE_period_ms = 10;        // Īsāks periods
+const unsigned long CONT_delay_ms = 0;          // Bez aiztures
+const unsigned long PULSE_burst_ms = 500;       // Garāks bursts
+const unsigned long PULSE_period_ms = 100;      // Īsāks periods
 
-// Randomization options
+// Randomization - atstāj ieslēgtu reālistiskumam
 const bool ENABLE_CHANNEL_HOP = true; 
-const bool RANDOMIZE_PIPE   = true; 
-const bool USE_JITTER       = true; 
+const bool RANDOMIZE_PIPE = true; 
+const bool USE_JITTER = false;                   // Izslēdz jitter maksimālam ātrumam
 
-// DJI characteristic channels
+// DJI channels
 const byte CHANNEL_LIST[] = {1, 12, 40, 76, 100, 124}; 
 const int CHANNEL_LIST_COUNT = sizeof(CHANNEL_LIST) / sizeof(CHANNEL_LIST[0]);
 
@@ -40,223 +40,174 @@ const int PIPE_COUNT = sizeof(DJI_PIPES) / sizeof(DJI_PIPES[0]);
 
 byte currentPipe[5] = {0x37, 0x44, 0x4A, 0x31, 0x00};
 
-// misc
+// Performance monitoring
 const int MAX_PAYLOAD = 32;
 unsigned long lastHopMillis = 0;
-const unsigned long HOP_INTERVAL_MS = 100; // DJI hops ~100ms
+const unsigned long HOP_INTERVAL_MS = 50;       // Ātrāks hopping
 
-// RNG helper
+uint32_t totalPackets = 0;
+unsigned long lastStatsMillis = 0;
+
+// High-speed RNG
 uint32_t rnd32() {
-  return ((uint32_t)random(0, 65536) << 16) | (uint32_t)random(0, 65536);
+  static uint32_t y = 2463534242UL;
+  y ^= (y << 13);
+  y ^= (y >> 17);
+  y ^= (y << 5);
+  return y;
 }
 
-// Simple CRC-8 calculation
-byte calculateCRC8(const byte *data, byte length) {
-  byte crc = 0x00;
-  for (byte i = 0; i < length; i++) {
-    crc ^= data[i];
-    for (byte j = 0; j < 8; j++) {
-      if (crc & 0x80) {
-        crc = (crc << 1) ^ 0x07;
-      } else {
-        crc <<= 1;
-      }
-    }
-  }
-  return crc;
-}
-
-// Create DJI-like payload
-void makeDJIPayload(byte *buf, byte &len) {
-  len = 32; // Fixed 32-byte packets like DJI
+// Optimized payload generation
+void makeDJIPayload(byte *buf) {
+  static uint32_t counter = 0;
   
-  // DJI-like header structure
-  buf[0] = 0xAA; // Sync byte 1
-  buf[1] = 0x55; // Sync byte 2
-  buf[2] = radio.getChannel(); // Current channel
-  buf[3] = 0x08; // Packet type indicator
-  buf[4] = millis() & 0xFF; // Timestamp LSB
-  buf[5] = (millis() >> 8) & 0xFF; // Timestamp MSB
+  // DJI-like header
+  buf[0] = 0xAA;
+  buf[1] = 0x55;
+  buf[2] = radio.getChannel();
+  buf[3] = 0x08;
+  buf[4] = counter & 0xFF;
+  buf[5] = (counter >> 8) & 0xFF;
   
-  // Payload data (simulated)
-  for (byte i = 6; i < len - 2; i++) {
-    buf[i] = (byte)(rnd32() & 0xFF);
+  // Fast payload fill
+  uint32_t rnd = rnd32();
+  for (byte i = 6; i < 30; i++) {
+    if (i % 4 == 0) rnd = rnd32();
+    buf[i] = (byte)(rnd >> ((i % 4) * 8));
   }
   
-  // Calculate CRC for the packet (excluding CRC bytes themselves)
-  buf[len - 2] = calculateCRC8(buf, len - 2);
-  buf[len - 1] = ~buf[len - 2]; // Simple complement as second CRC byte
-}
-
-// Apply small jitter +/- range_ms
-unsigned long withJitter(unsigned long base_ms, unsigned long range_ms = 5) {
-  if (!USE_JITTER || range_ms == 0) return base_ms;
-  long jitter = (long)(rnd32() % (2 * range_ms + 1)) - (long)range_ms;
-  long v = (long)base_ms + jitter;
-  if (v < 1) v = 1;
-  return (unsigned long)v;
-}
-
-// Apply jitter in microseconds
-unsigned long withJitterMicros(unsigned long base_us, unsigned long range_us = 100) {
-  if (!USE_JITTER || range_us == 0) return base_us;
-  long jitter = (long)(rnd32() % (2 * range_us + 1)) - (long)range_us;
-  long v = (long)base_us + jitter;
-  if (v < 10) v = 10;
-  return (unsigned long)v;
+  // Simple checksum
+  buf[30] = buf[0] ^ buf[1] ^ buf[2];
+  buf[31] = buf[3] ^ buf[4] ^ buf[5];
+  
+  counter++;
 }
 
 void setup() {
-  Serial.begin(19200);
-  Serial.println(F("=== DJI Drone Remote Simulator ==="));
-  Serial.println(F("For laboratory radar testing only"));
+  Serial.begin(115200);
+  Serial.println(F("=== DJI DRONE SIMULATOR - MAX PERFORMANCE ==="));
+  Serial.println(F("Transmitting at maximum possible rate"));
   
+  // Fast random seed
   randomSeed(analogRead(A0) ^ micros());
 
   if (!radio.begin()) {
-    Serial.println(F("NRF24L01 init FAILED - check wiring"));
+    Serial.println(F("NRF24L01 INIT FAILED"));
     while (1) {
       delay(1000);
       Serial.print(".");
     }
   }
 
-  // Configure for DJI-like transmission characteristics
-  radio.setPALevel(RF24_PA_MAX);
-  radio.setDataRate(RF24_1MBPS);
+  // MAXIMUM PERFORMANCE SETTINGS
+  radio.setPALevel(RF24_PA_MAX);        // Maximum power
+  radio.setDataRate(RF24_1MBPS);        // Fastest reliable data rate
   radio.setChannel(TEST_CHANNEL);
-  radio.setAutoAck(false);
-  radio.setCRCLength(RF24_CRC_DISABLED);
-  radio.setAddressWidth(3);
-  radio.setRetries(0, 0);
+  radio.setAutoAck(false);              // No ACK - maximum speed
+  radio.setCRCLength(RF24_CRC_DISABLED);// No CRC - faster
+  radio.setAddressWidth(3);             // Shorter addresses
+  radio.setRetries(0, 0);               // No retries
+  
+  // NOVĒRSTA KĻŪDA: izņemts setDynamicPayloads
+  // radio.setDynamicPayloads(false); // Šī komanda nav vajadzīga
+  
+  // Set fixed payload size manually
+  radio.setPayloadSize(32);             // Fixed payload size
   
   // Set initial pipe
   memcpy(currentPipe, DJI_PIPES[0], 5);
   radio.openWritingPipe(currentPipe);
   radio.stopListening();
 
-  Serial.print(F("Start channel: ")); Serial.println(TEST_CHANNEL);
-  Serial.print(F("Mode: ")); 
-  switch(MODE) {
-    case 1: Serial.println(F("BEACON (50Hz)")); break;
-    case 2: Serial.println(F("TELEMETRY (burst)")); break;
-    case 3: Serial.println(F("CONTINUOUS (200Hz)")); break;
-    case 4: Serial.println(F("PULSED")); break;
-  }
-  Serial.print(F("Channel hopping: ")); Serial.println(ENABLE_CHANNEL_HOP ? F("ON") : F("OFF"));
-  Serial.print(F("Randomize pipe: ")); Serial.println(RANDOMIZE_PIPE ? F("ON") : F("OFF"));
-  Serial.println(F("================================"));
+  Serial.println(F("CONFIG: MAX POWER, NO ACK, NO CRC"));
+  Serial.println(F("READY FOR MAXIMUM TRANSMISSION RATE"));
+  Serial.println(F("====================================="));
 }
 
 void loop() {
-  // Frequency and pipe hopping
+  // Fast frequency hopping
   if (ENABLE_CHANNEL_HOP && (millis() - lastHopMillis >= HOP_INTERVAL_MS)) {
     lastHopMillis = millis();
     
-    // Change channel
     byte newChannel = CHANNEL_LIST[rnd32() % CHANNEL_LIST_COUNT];
     radio.setChannel(newChannel);
     
-    // Change pipe if enabled
     if (RANDOMIZE_PIPE) {
       byte pipeIndex = rnd32() % PIPE_COUNT;
       memcpy(currentPipe, DJI_PIPES[pipeIndex], 5);
       radio.openWritingPipe(currentPipe);
     }
-    
-    // Debug output
-    Serial.print(F("HOP -> Ch:")); Serial.print(newChannel);
-    Serial.print(F(" Pipe:0x"));
-    for (int i = 0; i < 5; i++) {
-      if (currentPipe[i] < 0x10) Serial.print('0');
-      Serial.print(currentPipe[i], HEX);
-    }
-    Serial.println();
   }
 
-  // Run selected transmission mode
+  // High-speed transmission modes
   switch(MODE) {
     case 1: beaconMode(); break;
     case 2: telemetryMode(); break;
     case 3: continuousMode(); break;
     case 4: pulsedMode(); break;
-    default: beaconMode(); break;
+    default: continuousMode(); break; // Default to fastest
   }
 
-  // Periodic status report
-  printStatus();
+  // Performance monitoring
+  printPerformanceStats();
 }
 
 void sendDJIPacket() {
-  byte buf[MAX_PAYLOAD];
-  byte len;
-  makeDJIPayload(buf, len);
-
-  bool ok = radio.write(buf, len);
-
-  // Debug output with reduced frequency
-  static unsigned long lastDebug = 0;
-  static uint32_t packetCounter = 0;
-  packetCounter++;
-
-  if (millis() - lastDebug > 2000) {
-    lastDebug = millis();
-    Serial.print(F("TX: ")); Serial.print(packetCounter / 2); Serial.print(F(" pkt/s"));
-    Serial.print(F(" | Ch:")); Serial.print(radio.getChannel());
-    Serial.print(F(" | ")); Serial.println(ok ? F("OK") : F("FAIL"));
-    packetCounter = 0;
-  }
+  byte buf[32];
+  makeDJIPayload(buf);
+  
+  // ULTRA FAST TRANSMISSION - no error checking
+  radio.writeFast(buf, 32);
+  totalPackets++;
 }
 
 void beaconMode() {
   sendDJIPacket();
-  delay(withJitter(BEACON_interval_ms, 2));
+  // Minimālā aizture
+  delayMicroseconds(100); // ~10,000 packets/second
 }
 
 void telemetryMode() {
-  unsigned long burstStart = micros();
+  // Mega-burst mode
   for (int i = 0; i < TELE_PACKETS; i++) {
     sendDJIPacket();
-    delayMicroseconds(withJitterMicros(TELE_inner_delay_ms * 1000, 500));
   }
-  unsigned long burstTime = (micros() - burstStart) / 1000;
-  if (TELE_period_ms > burstTime) {
-    delay(withJitter(TELE_period_ms - burstTime, 5));
-  }
+  delay(1); // Īsa aizture starp burstiem
 }
 
 void continuousMode() {
+  // ABSOLŪTI MAKSIMĀLAIS ĀTRUMS - bez aiztures
   sendDJIPacket();
-  delayMicroseconds(withJitterMicros(CONT_delay_ms * 1000, 200));
+  // Nulle aiztures - maksimālā iespējamā frekvence
 }
 
 void pulsedMode() {
   unsigned long burstStart = millis();
   while (millis() - burstStart < PULSE_burst_ms) {
-    sendDJIPacket();
-    delayMicroseconds(withJitterMicros(500, 100)); // High rate during burst
+    sendDJIPacket(); // Continuous transmission during burst
   }
-  unsigned long elapsed = millis() - burstStart;
-  if (PULSE_period_ms > elapsed) {
-    delay(withJitter(PULSE_period_ms - elapsed, 10));
-  }
+  delay(PULSE_period_ms);
 }
 
-void printStatus() {
-  static unsigned long lastStatus = 0;
-  if (millis() - lastStatus > 10000) { // Every 10 seconds
-    lastStatus = millis();
-    Serial.println(F("--- STATUS ---"));
-    Serial.print(F("Mode: ")); 
-    switch(MODE) {
-      case 1: Serial.println(F("BEACON")); break;
-      case 2: Serial.println(F("TELEMETRY")); break;
-      case 3: Serial.println(F("CONTINUOUS")); break;
-      case 4: Serial.println(F("PULSED")); break;
+void printPerformanceStats() {
+  if (millis() - lastStatsMillis >= 1000) {
+    uint32_t packetsPerSecond = totalPackets;
+    totalPackets = 0;
+    lastStatsMillis = millis();
+    
+    Serial.print(F("SPEED: ")); Serial.print(packetsPerSecond); Serial.print(F(" pkt/s"));
+    Serial.print(F(" | DATA: ")); Serial.print(packetsPerSecond * 32); Serial.print(F(" B/s"));
+    Serial.print(F(" | Ch: ")); Serial.print(radio.getChannel());
+    Serial.print(F(" | Pipe: 0x"));
+    for (int i = 0; i < 3; i++) { // Show only first 3 bytes for speed
+      if (currentPipe[i] < 0x10) Serial.print('0');
+      Serial.print(currentPipe[i], HEX);
     }
-    Serial.print(F("Channel: ")); Serial.println(radio.getChannel());
-    Serial.print(F("Data Rate: 1Mbps | PA Level: MAX"));
-    Serial.print(F(" | Auto ACK: ")); Serial.println(radio.isAckPayloadAvailable() ? F("ON") : F("OFF"));
-    Serial.println(F("--------------"));
+    Serial.println();
+    
+    // Warn if speed is low
+    if (packetsPerSecond < 1000) {
+      Serial.println(F("WARNING: Low transmission rate - check hardware"));
+    }
   }
 }
